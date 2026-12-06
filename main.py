@@ -1,6 +1,7 @@
 import os
 import random
 import logging
+from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 import httpx
@@ -8,7 +9,12 @@ import httpx
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-app = FastAPI()
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await set_menu()
+    yield
+
+app = FastAPI(lifespan=lifespan)
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 BASE_URL = f"https://api.telegram.org/bot{BOT_TOKEN}"
@@ -128,7 +134,6 @@ async def root():
     return JSONResponse({"status": "ok", "service": "21-bot"})
 
 
-@app.on_event("startup")
 async def set_menu():
     await tg("setMyCommands", commands=[
         {"command": "play",    "description": "🎴 Начать новую игру в 21"},
@@ -145,6 +150,10 @@ async def set_webhook():
     result = await tg("setWebhook", url=external + "/webhook")
     return JSONResponse(result)
 
+
+@app.get("/webhook")
+async def webhook_get():
+    return JSONResponse({"ok": True})
 
 @app.post("/webhook")
 async def webhook(request: Request):
