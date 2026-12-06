@@ -150,6 +150,27 @@ async def set_webhook():
 async def webhook(request: Request):
     data = await request.json()
 
+    # ── Message ──────────────────────────────────────────────
+    if "message" in data:
+        msg = data["message"]
+        cid = msg["chat"]["id"]
+        text = msg.get("text", "").strip().lower()
+
+        if text in ("/play", "/newgame", "play", "newgame"):
+            pcards = draw(2)
+            dcards = draw(2)
+            ps = score(pcards)
+            game_text, rm = game_message(pcards, dcards,
+                                         "end" if ps == 21 else "play")
+            await tg("sendMessage", chat_id=cid, text=game_text,
+                     parse_mode="Markdown", reply_markup=rm)
+        elif text == "/help":
+            await tg("sendMessage", chat_id=cid,
+                     text="🎴 *Игра в 21*\n\nНажмите 🃏 Взять, чтобы взять карту, или ✋ Хватит, чтобы остановиться.\nЦель — набрать больше дилера, но не более 21.",
+                     parse_mode="Markdown")
+
+        return JSONResponse({"ok": True})
+
     # ── Inline query ──────────────────────────────────────────
     if "inline_query" in data:
         iq = data["inline_query"]
