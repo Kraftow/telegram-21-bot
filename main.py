@@ -9,10 +9,15 @@ import httpx
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    await set_menu()
+    try:
+        await set_menu()
+    except Exception as exc:
+        logger.error("set_menu failed: %s", exc)
     yield
+
 
 app = FastAPI(lifespan=lifespan)
 
@@ -27,6 +32,13 @@ VAL_SCORE = {"2": 2, "3": 3, "4": 4, "5": 5, "6": 6,
              "7": 7, "8": 8, "9": 9, "T": 10, "J": 10,
              "Q": 10, "K": 10, "A": 11}
 ALL_CARDS = [v + s for s in "shdc" for v in "23456789TJQKA"]
+
+HELP_TEXT = (
+    "🎴 *Игра в 21*\n\n"
+    "Нажмите 🃏 Взять, чтобы взять карту, или ✋ Хватит, чтобы остановиться.\n"
+    "Цель — набрать больше дилера, но не более 21.\n\n"
+    "Команды: /play — новая игра"
+)
 
 
 def draw(n=1):
@@ -60,9 +72,16 @@ def dec(s):
 
 
 async def tg(method, **kw):
-    async with httpx.AsyncClient() as client:
-        resp = await client.post(f"{BASE_URL}/{method}", json=kw, timeout=10)
-    return resp.json()
+    try:
+        async with httpx.AsyncClient() as client:
+            resp = await client.post(f"{BASE_URL}/{method}", json=kw, timeout=10)
+        data = resp.json()
+        if not data.get("ok"):
+            logger.warning("Telegram %s failed: %s", method, data)
+        return data
+    except Exception as exc:
+        logger.error("Telegram %s error: %s", method, exc)
+        return {"ok": False, "error": str(exc)}
 
 
 def kb_play(pcards, dcards):
@@ -81,7 +100,7 @@ def kb_again():
 
 def dealer_draws(dcards):
     while score(dcards) < 17:
-        dcards += draw(1)
+        dcards = dcards + draw(1)
     return dcards
 
 
@@ -129,6 +148,14 @@ def game_message(pcards, dcards, phase="play"):
     return header + body, kb_again()
 
 
+def new_game():
+    pcards = draw(2)
+    dcards = draw(2)
+    phase = "end" if score(pcards) == 21 else "play"
+    text, rm = game_message(pcards, dcards, phase)
+    return pcards, text, rm
+
+
 @app.get("/")
 async def root():
     return JSONResponse({"status": "ok", "service": "21-bot"})
@@ -147,7 +174,8 @@ async def set_webhook():
     external = os.environ.get("RENDER_EXTERNAL_URL", "")
     if not external:
         return JSONResponse({"error": "RENDER_EXTERNAL_URL not set"}, status_code=400)
-    result = await tg("setWebhook", url=external + "/webhook")
+    result = await tg("setWebhook", url=external + "/webhook",
+                      allowed_updates=["message", "callback_query", "inline_query"])
     return JSONResponse(result)
 
 
@@ -155,30 +183,34 @@ async def set_webhook():
 async def webhook_get():
     return JSONResponse({"ok": True})
 
+
 @app.post("/webhook")
 async def webhook(request: Request):
-    data = await request.json()
+    try:
+        data = await request.json()
+        await handle_update(data)
+    except Exception as exc:
+        # Всегда отвечаем 200, чтобы Telegram не копил повторные отправки
+        logger.exception("Update error: %s", exc)
+    return JSONResponse({"ok": True})
 
+
+async def handle_update(data: dict):
     # ── Message ──────────────────────────────────────────────
     if "message" in data:
         msg = data["message"]
         cid = msg["chat"]["id"]
-        text = msg.get("text", "").strip().lower()
+        # убираем суффикс @botname (в группах команды приходят как /play@bot)
+        text = (msg.get("text") or "").strip().lower().split("@")[0].split(" ")[0]
 
-        if text in ("/play", "/newgame", "play", "newgame"):
-            pcards = draw(2)
-            dcards = draw(2)
-            ps = score(pcards)
-            game_text, rm = game_message(pcards, dcards,
-                                         "end" if ps == 21 else "play")
+        if text in ("/start", "/play", "/newgame", "play", "newgame"):
+            _, game_text, rm = new_game()
             await tg("sendMessage", chat_id=cid, text=game_text,
                      parse_mode="Markdown", reply_markup=rm)
         elif text == "/help":
             await tg("sendMessage", chat_id=cid,
-                     text="🎴 *Игра в 21*\n\nНажмите 🃏 Взять, чтобы взять карту, или ✋ Хватит, чтобы остановиться.\nЦель — набрать больше дилера, но не более 21.",
-                     parse_mode="Markdown")
-
-        return JSONResponse({"ok": True})
+                     text=HELP_TEXT, parse_mode="Markdown")
+        return
 
     # ── Inline query ──────────────────────────────────────────
     if "inline_query" in data:
@@ -187,14 +219,12 @@ async def webhook(request: Request):
         q = iq.get("query", "").strip().lower()
 
         if q and q not in ("21", "очко", "play", "bj", "blackjack", "game"):
-            return JSONResponse({"ok": True})
+            await tg("answerInlineQuery", inline_query_id=qid,
+                     results=[], cache_time=0, is_personal=True)
+            return
 
-        pcards = draw(2)
-        dcards = draw(2)
+        pcards, text, rm = new_game()
         ps = score(pcards)
-
-        text, rm = game_message(pcards, dcards,
-                                "end" if ps == 21 else "play")
 
         await tg("answerInlineQuery",
                  inline_query_id=qid,
@@ -211,42 +241,42 @@ async def webhook(request: Request):
                  }],
                  cache_time=0,
                  is_personal=True)
-        return JSONResponse({"ok": True})
+        return
 
     # ── Callback query ────────────────────────────────────────
     if "callback_query" in data:
         cq = data["callback_query"]
         cqid = cq["id"]
-        cb = cq["data"]
+        cb = cq.get("data", "")
         msg = cq.get("message") or {}
         cid = msg.get("chat", {}).get("id")
         mid = msg.get("message_id")
+        imid = cq.get("inline_message_id")
 
-        if not cid or not mid:
+        # Обычное сообщение или сообщение, отправленное через inline-режим
+        if imid:
+            target = {"inline_message_id": imid}
+        elif cid and mid:
+            target = {"chat_id": cid, "message_id": mid}
+        else:
             await tg("answerCallbackQuery", callback_query_id=cqid)
-            return JSONResponse({"ok": True})
+            return
 
         try:
             # ── New game ────────────────────────────────────────
             if cb == "new":
-                pcards = draw(2)
-                dcards = draw(2)
-                text, rm = game_message(pcards, dcards, "play")
-                await tg("editMessageText",
-                         chat_id=cid, message_id=mid,
-                         text=text, parse_mode="Markdown", reply_markup=rm)
+                _, text, rm = new_game()
 
             # ── Hit ─────────────────────────────────────────────
             elif cb.startswith("h:"):
                 _, state = cb.split(":", 1)
                 pcards, dcards = dec(state)
-                pcards += draw(1)
+                pcards = pcards + draw(1)
                 ps = score(pcards)
+                if ps == 21:
+                    dcards = dealer_draws(dcards)
                 text, rm = game_message(pcards, dcards,
                                         "end" if ps >= 21 else "play")
-                await tg("editMessageText",
-                         chat_id=cid, message_id=mid,
-                         text=text, parse_mode="Markdown", reply_markup=rm)
 
             # ── Stand ───────────────────────────────────────────
             elif cb.startswith("s:"):
@@ -254,14 +284,15 @@ async def webhook(request: Request):
                 pcards, dcards = dec(state)
                 dcards = dealer_draws(dcards)
                 text, rm = game_message(pcards, dcards, "end")
-                await tg("editMessageText",
-                         chat_id=cid, message_id=mid,
-                         text=text, parse_mode="Markdown", reply_markup=rm)
+
+            else:
+                await tg("answerCallbackQuery", callback_query_id=cqid)
+                return
+
+            await tg("editMessageText", text=text, parse_mode="Markdown",
+                     reply_markup=rm, **target)
 
         except Exception as exc:
-            logger.error("Callback error: %s", exc)
+            logger.exception("Callback error: %s", exc)
 
         await tg("answerCallbackQuery", callback_query_id=cqid)
-        return JSONResponse({"ok": True})
-
-    return JSONResponse({"ok": True})
