@@ -128,6 +128,15 @@ async def root():
     return JSONResponse({"status": "ok", "service": "21-bot"})
 
 
+@app.on_event("startup")
+async def set_menu():
+    await tg("setMyCommands", commands=[
+        {"command": "play",    "description": "🎴 Начать новую игру в 21"},
+        {"command": "newgame", "description": "🔄 Перезапустить игру"},
+        {"command": "help",    "description": "❓ Правила и помощь"},
+    ])
+
+
 @app.get("/setwebhook")
 async def set_webhook():
     external = os.environ.get("RENDER_EXTERNAL_URL", "")
